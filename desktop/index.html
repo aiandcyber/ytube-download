@@ -59,6 +59,24 @@
               <button type="button" id="run" class="btn primary">Download</button>
               <button type="button" id="cancel" class="btn ghost danger hidden">Cancel</button>
             </div>
+
+            <div id="progress-panel" class="progress-panel hidden" aria-live="polite">
+              <ol class="progress-steps" aria-label="Download steps">
+                <li data-step="preparing">Preparing tools</li>
+                <li data-step="downloading">Downloading</li>
+                <li data-step="merging">Joining picture and sound</li>
+                <li data-step="saving">Saving file</li>
+              </ol>
+              <div class="progress-phase" id="progress-phase">Working…</div>
+              <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-bar">
+                <div class="progress-fill" id="progress-fill"></div>
+              </div>
+              <div class="progress-meta">
+                <span id="progress-pct"></span>
+                <span id="progress-detail"></span>
+              </div>
+            </div>
+
             <p id="status" class="status" role="status"></p>
             <footer class="app-footer">
               <span>© 2026 AI-forAll Hong Kong Limited</span>

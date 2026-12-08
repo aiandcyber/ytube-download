@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { mountAgentPanel } from "./agentPanel";
 
@@ -185,9 +186,50 @@ async function refreshEstimate() {
 }
 
 type ToolsStatus = { ready: boolean; message: string };
+type ProgressEvent = { phase: string; percent: number | null; detail: string };
+
+const STEP_ORDER = ["preparing", "downloading", "merging", "saving"] as const;
+
+function showProgress(on: boolean) {
+  document.querySelector("#progress-panel")?.classList.toggle("hidden", !on);
+}
+
+function setProgressUI(ev: ProgressEvent) {
+  showProgress(true);
+  const phaseEl = document.querySelector("#progress-phase");
+  const fill = document.querySelector<HTMLElement>("#progress-fill");
+  const bar = document.querySelector("#progress-bar");
+  const pctEl = document.querySelector("#progress-pct");
+  const detailEl = document.querySelector("#progress-detail");
+  if (phaseEl) phaseEl.textContent = ev.detail || ev.phase;
+  if (detailEl) detailEl.textContent = "";
+  const pct = ev.percent == null ? null : Math.max(0, Math.min(100, ev.percent));
+  if (fill) fill.style.width = pct == null ? "15%" : `${pct}%`;
+  if (bar) bar.setAttribute("aria-valuenow", pct == null ? "0" : String(Math.round(pct)));
+  if (pctEl) pctEl.textContent = pct == null ? "" : `${Math.round(pct)}%`;
+
+  let active = ev.phase;
+  if (active === "done") active = "saving";
+  if (active === "error") active = "";
+  const activeIdx = STEP_ORDER.indexOf(active as (typeof STEP_ORDER)[number]);
+  document.querySelectorAll<HTMLElement>(".progress-steps li").forEach((li) => {
+    const step = li.dataset.step || "";
+    const idx = STEP_ORDER.indexOf(step as (typeof STEP_ORDER)[number]);
+    li.classList.remove("active", "done");
+    if (activeIdx >= 0 && idx >= 0 && idx < activeIdx) li.classList.add("done");
+    if (step === active) li.classList.add("active");
+    if (ev.phase === "done" && step === "saving") {
+      li.classList.remove("active");
+      li.classList.add("done");
+    }
+  });
+}
 
 async function prepareTools(showStatus: boolean) {
-  if (showStatus) setStatus("Preparing download tools…");
+  if (showStatus) {
+    setProgressUI({ phase: "preparing", percent: 5, detail: "Preparing download tools…" });
+    setStatus("Preparing download tools…");
+  }
   try {
     const status = await invoke<ToolsStatus>("ensure_download_tools");
     if (showStatus && status.message && status.message !== "Ready.") {
@@ -196,6 +238,7 @@ async function prepareTools(showStatus: boolean) {
     return true;
   } catch (err) {
     setStatus(String(err), "err");
+    showProgress(false);
     return false;
   }
 }
@@ -211,21 +254,28 @@ async function runDownload() {
     return;
   }
   setBusy(true);
-  setStatus("Preparing download tools…");
+  setStatus("");
+  setProgressUI({ phase: "preparing", percent: 2, detail: "Preparing download tools…" });
   try {
     const ok = await prepareTools(false);
     if (!ok) return;
-    setStatus(audioOnly ? "Downloading MP3…" : "Downloading MP4…");
+    setProgressUI({
+      phase: "downloading",
+      percent: 5,
+      detail: audioOnly ? "Downloading audio…" : "Downloading video…",
+    });
     const result = await invoke<DownloadResult>("download_youtube", {
       url,
       audioOnly,
       quality: quality?.value || (audioOnly ? "192" : "720"),
       saveDir: saveDir?.value?.trim() || null,
     });
+    setProgressUI({ phase: "done", percent: 100, detail: result.message });
     setStatus(`${result.message}\n${result.path}`, "ok");
   } catch (err) {
     const msg = String(err);
     setStatus(msg, msg.toLowerCase().includes("cancel") ? "" : "err");
+    showProgress(false);
   } finally {
     setBusy(false);
   }
@@ -295,9 +345,16 @@ window.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  void listen<ProgressEvent>("download-progress", (event) => {
+    setProgressUI(event.payload);
+  });
+
   void restoreSession();
   void loadContactFromServer();
   void prepareTools(true).then((ok) => {
-    if (ok) setStatus("");
+    if (ok) {
+      setStatus("");
+      showProgress(false);
+    }
   });
 });

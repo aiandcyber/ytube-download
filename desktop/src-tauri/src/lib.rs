@@ -8,14 +8,14 @@ use deps::{
 };
 use serde::Serialize;
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 struct AppAuth(Mutex<AuthState>);
 
@@ -35,6 +35,71 @@ struct DownloadResult {
 struct ToolsStatus {
     ready: bool,
     message: String,
+}
+
+#[derive(Clone, Serialize)]
+struct ProgressEvent {
+    phase: String,
+    percent: Option<f64>,
+    detail: String,
+}
+
+fn emit_progress(app: &AppHandle, phase: &str, percent: Option<f64>, detail: &str) {
+    let _ = app.emit(
+        "download-progress",
+        ProgressEvent {
+            phase: phase.to_string(),
+            percent,
+            detail: detail.to_string(),
+        },
+    );
+}
+
+/// True for leftover stream files like `title [id].f396.mp4` (video-only / incomplete).
+fn is_format_id_fragment(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(ext, "mp4" | "webm" | "m4a" | "mkv" | "opus") {
+        return false;
+    }
+    let Some((_, fmt)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    fmt.starts_with('f') && fmt.len() > 1 && fmt[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+fn parse_progress_line(app: &AppHandle, line: &str) {
+    let lower = line.to_lowercase();
+    if lower.contains("[merger]") || lower.contains("merging formats") {
+        emit_progress(app, "merging", Some(92.0), "Joining picture and sound…");
+        return;
+    }
+    if lower.contains("[extractaudio]") || lower.contains("[ffmpeg]") {
+        emit_progress(app, "merging", Some(95.0), "Converting audio…");
+        return;
+    }
+    if lower.contains("[download]") {
+        if let Some(pct) = line
+            .split_whitespace()
+            .find_map(|t| t.strip_suffix('%').and_then(|n| n.parse::<f64>().ok()))
+        {
+            let clamped = pct.clamp(0.0, 100.0);
+            emit_progress(
+                app,
+                "downloading",
+                Some(clamped * 0.9), // leave headroom for merge
+                &format!("Downloading… {clamped:.0}%"),
+            );
+            return;
+        }
+        if lower.contains("destination:") {
+            emit_progress(app, "downloading", None, "Downloading…");
+        }
+    }
 }
 
 fn default_downloads_dir() -> Result<PathBuf, String> {
@@ -343,6 +408,7 @@ fn cancel_download(ctl: State<'_, DownloadCtl>) -> Result<(), String> {
 
 #[tauri::command]
 fn download_youtube(
+    app: AppHandle,
     url: String,
     audio_only: bool,
     quality: String,
@@ -360,7 +426,12 @@ fn download_youtube(
     ctl.cancel.store(false, Ordering::SeqCst);
     clear_work(&ctl);
 
-    let tools = ensure_toolchain()?;
+    emit_progress(&app, "preparing", Some(2.0), "Preparing download tools…");
+    let tools = ensure_toolchain().map_err(|e| {
+        emit_progress(&app, "error", None, &e);
+        e
+    })?;
+
     let save_dir = match save_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => default_downloads_dir()?,
@@ -387,6 +458,7 @@ fn download_youtube(
         template,
         "--print".into(),
         "after_move:filepath".into(),
+        "--progress".into(),
     ]);
 
     if audio_only {
@@ -407,13 +479,31 @@ fn download_youtube(
     }
     args.push(url);
 
-    let child = silent_command(&tools.yt_dlp)
+    emit_progress(&app, "downloading", Some(5.0), "Starting download…");
+
+    let mut child = silent_command(&tools.yt_dlp)
         .args(&args)
         .spawn()
         .map_err(|e| {
             clear_work(&ctl);
             format!("Could not start download: {e}")
         })?;
+
+    let stderr_acc = Arc::new(Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let app_progress = app.clone();
+        let acc = stderr_acc.clone();
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().flatten() {
+                if let Ok(mut buf) = acc.lock() {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+                parse_progress_line(&app_progress, &line);
+            }
+        });
+    }
 
     {
         let mut guard = ctl
@@ -433,6 +523,7 @@ fn download_youtube(
                 *guard = None;
             }
             clear_work(&ctl);
+            emit_progress(&app, "error", None, "Download cancelled.");
             return Err("Download cancelled.".into());
         }
 
@@ -446,15 +537,22 @@ fn download_youtube(
                 .ok_or_else(|| "Download process missing.".to_string())?;
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    let (stdout, stderr) = read_pipe(child);
+                    let (stdout, _) = read_pipe(child);
                     let _ = guard.take();
+                    let stderr = stderr_acc
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
                     if ctl.cancel.load(Ordering::SeqCst) {
                         clear_work(&ctl);
+                        emit_progress(&app, "error", None, "Download cancelled.");
                         return Err("Download cancelled.".into());
                     }
                     if !status.success() {
                         clear_work(&ctl);
-                        return Err(user_facing_error(&stderr));
+                        let msg = user_facing_error(&stderr);
+                        emit_progress(&app, "error", None, &msg);
+                        return Err(msg);
                     }
                     let produced = stdout
                         .lines()
@@ -464,10 +562,25 @@ fn download_youtube(
                         .map(PathBuf::from);
                     let Some(produced) = produced.filter(|p| p.is_file()) else {
                         clear_work(&ctl);
-                        return Err("Download finished but no file was produced.".into());
+                        let msg = "Download finished but no file was produced.".to_string();
+                        emit_progress(&app, "error", None, &msg);
+                        return Err(msg);
                     };
+                    if is_format_id_fragment(&produced) {
+                        clear_work(&ctl);
+                        let msg = "Download incomplete (picture and sound were not joined). Please try again.".to_string();
+                        emit_progress(&app, "error", None, &msg);
+                        return Err(msg);
+                    }
+                    emit_progress(&app, "saving", Some(98.0), "Saving file…");
                     let final_path = promote_to_save_dir(&produced, &save_dir)?;
                     clear_work(&ctl);
+                    emit_progress(
+                        &app,
+                        "done",
+                        Some(100.0),
+                        if audio_only { "MP3 ready." } else { "MP4 ready." },
+                    );
                     return Ok(DownloadResult {
                         message: if audio_only {
                             "MP3 saved.".into()
@@ -481,7 +594,9 @@ fn download_youtube(
                 Err(e) => {
                     let _ = guard.take();
                     clear_work(&ctl);
-                    return Err(format!("Download failed: {e}"));
+                    let msg = format!("Download failed: {e}");
+                    emit_progress(&app, "error", None, &msg);
+                    return Err(msg);
                 }
             }
         }
