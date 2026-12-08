@@ -184,6 +184,22 @@ async function refreshEstimate() {
   }
 }
 
+type ToolsStatus = { ready: boolean; message: string };
+
+async function prepareTools(showStatus: boolean) {
+  if (showStatus) setStatus("Preparing download tools…");
+  try {
+    const status = await invoke<ToolsStatus>("ensure_download_tools");
+    if (showStatus && status.message && status.message !== "Ready.") {
+      setStatus(status.message, "ok");
+    }
+    return true;
+  } catch (err) {
+    setStatus(String(err), "err");
+    return false;
+  }
+}
+
 async function runDownload() {
   if (busy) return;
   const input = document.querySelector<HTMLInputElement>("#url");
@@ -195,8 +211,11 @@ async function runDownload() {
     return;
   }
   setBusy(true);
-  setStatus("Downloading…");
+  setStatus("Preparing download tools…");
   try {
+    const ok = await prepareTools(false);
+    if (!ok) return;
+    setStatus(audioOnly ? "Downloading MP3…" : "Downloading MP4…");
     const result = await invoke<DownloadResult>("download_youtube", {
       url,
       audioOnly,
@@ -278,4 +297,7 @@ window.addEventListener("DOMContentLoaded", () => {
 
   void restoreSession();
   void loadContactFromServer();
+  void prepareTools(true).then((ok) => {
+    if (ok) setStatus("");
+  });
 });

@@ -1,11 +1,16 @@
 mod auth;
+mod deps;
 
 use auth::{AuthInfo, AuthState};
+use deps::{
+    cleanup_path, ensure_toolchain, new_work_dir, silent_command, tools_ready, user_facing_error,
+    yt_dlp_common_args, Toolchain,
+};
 use serde::Serialize;
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -17,6 +22,7 @@ struct AppAuth(Mutex<AuthState>);
 struct DownloadCtl {
     child: Mutex<Option<Child>>,
     cancel: AtomicBool,
+    work_dir: Mutex<Option<PathBuf>>,
 }
 
 #[derive(Serialize)]
@@ -25,62 +31,10 @@ struct DownloadResult {
     message: String,
 }
 
-fn app_bin_dir() -> Result<PathBuf, String> {
-    let base = dirs::data_local_dir()
-        .ok_or_else(|| "No local data directory".to_string())?
-        .join("ytube-download");
-    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-    Ok(base)
-}
-
-fn yt_dlp_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "yt-dlp.exe"
-    } else {
-        "yt-dlp"
-    }
-}
-
-fn yt_dlp_download_url() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-    } else if cfg!(target_os = "macos") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
-    } else {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
-    }
-}
-
-fn ensure_yt_dlp() -> Result<PathBuf, String> {
-    if let Ok(p) = which::which("yt-dlp").or_else(|_| which::which("yt_dlp")) {
-        return Ok(p);
-    }
-    let local = app_bin_dir()?.join(yt_dlp_name());
-    if local.exists() {
-        return Ok(local);
-    }
-
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let bytes = client
-        .get(yt_dlp_download_url())
-        .send()
-        .map_err(|e| format!("Could not download yt-dlp: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("yt-dlp download failed: {e}"))?
-        .bytes()
-        .map_err(|e| e.to_string())?;
-    fs::write(&local, &bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&local).map_err(|e| e.to_string())?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&local, perms).map_err(|e| e.to_string())?;
-    }
-    Ok(local)
+#[derive(Serialize)]
+struct ToolsStatus {
+    ready: bool,
+    message: String,
 }
 
 fn default_downloads_dir() -> Result<PathBuf, String> {
@@ -179,7 +133,6 @@ fn size_from_selected(info: &serde_json::Value, duration: Option<f64>) -> Result
     }
 
     if !any || total == 0 {
-        // Last resort: duration × total bitrate of selected stream(s)
         let tbr = info
             .get("tbr")
             .and_then(|v| v.as_f64())
@@ -225,6 +178,97 @@ struct SizeEstimate {
     approximate: bool,
 }
 
+fn read_pipe(child: &mut Child) -> (String, String) {
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut stdout);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr);
+    }
+    (stdout, stderr)
+}
+
+fn clear_work(ctl: &DownloadCtl) {
+    if let Ok(mut guard) = ctl.work_dir.lock() {
+        if let Some(dir) = guard.take() {
+            cleanup_path(&dir);
+        }
+    }
+}
+
+fn unique_dest(dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    for i in 2..1000 {
+        let p = dir.join(format!("{stem} ({i}){ext}"));
+        if !p.exists() {
+            return p;
+        }
+    }
+    dir.join(format!("{stem}-{}{ext}", rand::random::<u32>()))
+}
+
+fn promote_to_save_dir(produced: &Path, save_dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(save_dir).map_err(|e| e.to_string())?;
+    let name = produced
+        .file_name()
+        .ok_or_else(|| "Missing output file name".to_string())?;
+    let dest = unique_dest(save_dir, &name.to_string_lossy());
+    if fs::rename(produced, &dest).is_err() {
+        fs::copy(produced, &dest).map_err(|e| format!("Could not save file: {e}"))?;
+        let _ = fs::remove_file(produced);
+    }
+    Ok(dest)
+}
+
+fn run_yt_dlp_json(tools: &Toolchain, extra: &[String]) -> Result<serde_json::Value, String> {
+    let mut args = yt_dlp_common_args(tools);
+    args.extend([
+        "--skip-download".into(),
+        "--no-warnings".into(),
+        "-J".into(),
+    ]);
+    args.extend(extra.iter().cloned());
+
+    let output = silent_command(&tools.yt_dlp)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("Could not read video info: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(user_facing_error(&err));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("Could not read video info: {e}"))
+}
+
+#[tauri::command]
+fn ensure_download_tools() -> Result<ToolsStatus, String> {
+    if tools_ready() {
+        return Ok(ToolsStatus {
+            ready: true,
+            message: "Ready.".into(),
+        });
+    }
+    ensure_toolchain()?;
+    Ok(ToolsStatus {
+        ready: true,
+        message: "Download tools ready.".into(),
+    })
+}
+
 #[tauri::command]
 fn estimate_download_size(
     url: String,
@@ -240,37 +284,14 @@ fn estimate_download_size(
         return Err("URL must be a YouTube link.".into());
     }
 
-    let yt = ensure_yt_dlp()?;
-
-    // Match the same format selection the downloader uses.
-    let mut args: Vec<String> = vec![
-        "--no-playlist".into(),
-        "--skip-download".into(),
-        "--no-warnings".into(),
-        "--no-color".into(),
-        "-J".into(),
-    ];
+    let tools = ensure_toolchain()?;
+    let mut extra = Vec::new();
     if audio_only {
-        // Final file is re-encoded MP3 at the chosen bitrate — estimate from duration.
-        args.push(url.clone());
+        extra.push(url.clone());
     } else {
-        args.extend(["-f".into(), video_format(&quality), url.clone()]);
+        extra.extend(["-f".into(), video_format(&quality), url.clone()]);
     }
-
-    let output = Command::new(&yt)
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("Failed to probe video: {e}"))?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Could not read video info:\n{err}"));
-    }
-
-    let info: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("Bad yt-dlp JSON: {e}"))?;
+    let info = run_yt_dlp_json(&tools, &extra)?;
     let duration = info.get("duration").and_then(|v| v.as_f64());
 
     if audio_only {
@@ -285,18 +306,6 @@ fn estimate_download_size(
     }
 
     size_from_selected(&info, duration)
-}
-
-fn read_pipe(child: &mut Child) -> (String, String) {
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut stdout);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut stderr);
-    }
-    (stdout, stderr)
 }
 
 #[tauri::command]
@@ -349,28 +358,36 @@ fn download_youtube(
     }
 
     ctl.cancel.store(false, Ordering::SeqCst);
+    clear_work(&ctl);
 
-    let yt = ensure_yt_dlp()?;
-    let out_dir = match save_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let tools = ensure_toolchain()?;
+    let save_dir = match save_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => default_downloads_dir()?,
     };
-    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&save_dir).map_err(|e| e.to_string())?;
 
-    let template = out_dir
+    let work = new_work_dir()?;
+    {
+        let mut guard = ctl
+            .work_dir
+            .lock()
+            .map_err(|_| "Download lock poisoned".to_string())?;
+        *guard = Some(work.clone());
+    }
+
+    let template = work
         .join("%(title).80B [%(id)s].%(ext)s")
         .to_string_lossy()
         .to_string();
 
-    let mut args: Vec<String> = vec![
-        "--no-playlist".into(),
+    let mut args = yt_dlp_common_args(&tools);
+    args.extend([
         "-o".into(),
         template,
         "--print".into(),
         "after_move:filepath".into(),
-        "--newline".into(),
-        "--no-color".into(),
-    ];
+    ]);
 
     if audio_only {
         args.extend([
@@ -390,12 +407,13 @@ fn download_youtube(
     }
     args.push(url);
 
-    let child = Command::new(&yt)
+    let child = silent_command(&tools.yt_dlp)
         .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
+        .map_err(|e| {
+            clear_work(&ctl);
+            format!("Could not start download: {e}")
+        })?;
 
     {
         let mut guard = ctl
@@ -414,6 +432,7 @@ fn download_youtube(
                 }
                 *guard = None;
             }
+            clear_work(&ctl);
             return Err("Download cancelled.".into());
         }
 
@@ -430,32 +449,38 @@ fn download_youtube(
                     let (stdout, stderr) = read_pipe(child);
                     let _ = guard.take();
                     if ctl.cancel.load(Ordering::SeqCst) {
+                        clear_work(&ctl);
                         return Err("Download cancelled.".into());
                     }
                     if !status.success() {
-                        return Err(format!("Download failed:\n{stderr}"));
+                        clear_work(&ctl);
+                        return Err(user_facing_error(&stderr));
                     }
-                    let path = stdout
+                    let produced = stdout
                         .lines()
                         .map(str::trim)
                         .filter(|l| !l.is_empty())
                         .last()
-                        .unwrap_or("")
-                        .to_string();
-                    if path.is_empty() {
-                        return Ok(DownloadResult {
-                            path: out_dir.to_string_lossy().to_string(),
-                            message: "Saved.".into(),
-                        });
-                    }
+                        .map(PathBuf::from);
+                    let Some(produced) = produced.filter(|p| p.is_file()) else {
+                        clear_work(&ctl);
+                        return Err("Download finished but no file was produced.".into());
+                    };
+                    let final_path = promote_to_save_dir(&produced, &save_dir)?;
+                    clear_work(&ctl);
                     return Ok(DownloadResult {
-                        message: "Download complete.".into(),
-                        path,
+                        message: if audio_only {
+                            "MP3 saved.".into()
+                        } else {
+                            "MP4 saved.".into()
+                        },
+                        path: final_path.to_string_lossy().to_string(),
                     });
                 }
                 Ok(None) => {}
                 Err(e) => {
                     let _ = guard.take();
+                    clear_work(&ctl);
                     return Err(format!("Download failed: {e}"));
                 }
             }
@@ -474,11 +499,13 @@ pub fn run() {
         .manage(DownloadCtl {
             child: Mutex::new(None),
             cancel: AtomicBool::new(false),
+            work_dir: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             download_youtube,
             cancel_download,
             estimate_download_size,
+            ensure_download_tools,
             get_auth,
             restore_session,
             sign_in,

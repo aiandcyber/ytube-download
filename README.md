@@ -32,7 +32,7 @@ npm install
 npm run tauri dev
 ```
 
-Download uses **`yt-dlp` on PATH** (install separately for now; later we can bundle it).
+The app **manages its own tools** (yt-dlp, ffmpeg, Deno) under the user data folder — no separate installs, no console flash. Downloads use a private work folder; only the final MP4/MP3 is moved to the save location.
 
 ### Auth0 callback on each user’s PC
 
