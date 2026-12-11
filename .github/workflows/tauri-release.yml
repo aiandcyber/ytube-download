@@ -24,6 +24,11 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Show rustc
+        run: rustc -V && cargo -V
 
       - name: Install frontend deps
         working-directory: desktop
@@ -54,6 +59,11 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Show rustc
+        run: rustc -V && cargo -V
 
       - name: Install frontend deps
         working-directory: desktop
